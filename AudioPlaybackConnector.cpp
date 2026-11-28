@@ -34,7 +34,7 @@ namespace
 
 	// resume_after (and any other thread-pool continuation) must come back to the UI
 	// thread before touching the picker, the connection table, or XAML.
-	winrt::IAsyncAction ResumeOnUi(UiAffinity ui)
+	winrt::Windows::Foundation::IAsyncAction ResumeOnUi(UiAffinity ui)
 	{
 		if (ui.queue)
 		{
@@ -44,7 +44,7 @@ namespace
 		co_await ui.context;
 	}
 
-	winrt::IAsyncAction DelayOnUi(UiAffinity ui, std::chrono::milliseconds delay)
+	winrt::Windows::Foundation::IAsyncAction DelayOnUi(UiAffinity ui, std::chrono::milliseconds delay)
 	{
 		if (delay.count() > 0)
 			co_await winrt::resume_after(delay);
@@ -561,6 +561,7 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 
 	bool success = false;
 	bool settleOnce = true;
+	bool outerFailed = false;
 	std::wstring errorMessage;
 	int failures = 0;
 
@@ -584,6 +585,9 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 			AudioPlaybackConnection connection = nullptr;
 			bool retryable = true;
 			bool opened = false;
+			bool attemptFailed = false;
+			std::wstring attemptMessage;
+			uint32_t attemptCode = 0;
 			try
 			{
 				connection = AudioPlaybackConnection::TryCreateFromId(device.Id());
@@ -651,14 +655,20 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 			}
 			catch (winrt::hresult_error const& ex)
 			{
-				auto message = FormatHresult(ex);
-				auto code = static_cast<uint32_t>(ex.code());
+				// co_await is not allowed in a catch block on this compiler.
+				attemptFailed = true;
+				attemptMessage = FormatHresult(ex);
+				attemptCode = static_cast<uint32_t>(ex.code());
 				LOG_CAUGHT_EXCEPTION();
+			}
+
+			if (attemptFailed)
+			{
 				co_await ResumeOnUi(ui);
 				if (g_shuttingDown || !IsCurrentAttempt(deviceId, generation))
 					co_return;
-				errorMessage = std::move(message);
-				retryable = IsRetryableHresult(code);
+				errorMessage = std::move(attemptMessage);
+				retryable = IsRetryableHresult(attemptCode);
 				opened = false;
 			}
 
@@ -709,8 +719,13 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 	catch (winrt::hresult_error const&)
 	{
 		LOG_CAUGHT_EXCEPTION();
+		outerFailed = true;
 		if (errorMessage.empty())
 			errorMessage = _(L"Unknown error");
+	}
+
+	if (outerFailed)
+	{
 		try
 		{
 			co_await ResumeOnUi(ui);
