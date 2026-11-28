@@ -11,12 +11,9 @@ void UpdateNotifyIcon();
 
 namespace
 {
+	// Only used after a connection was actually closed, so a new open does not start
+	// while Windows is still releasing the previous one. A first connect does not wait.
 	constexpr auto kReconnectCooldown = std::chrono::milliseconds(1500);
-	constexpr auto kRetryDelay = std::chrono::milliseconds(1000);
-	// A successful OpenAsync often still has no audio until the connection is released
-	// and opened once more. Two seconds matches the pause that makes a manual second
-	// connect start working.
-	constexpr auto kSettleDelay = std::chrono::milliseconds(2000);
 	constexpr int kMaxAttempts = 3;
 
 	struct UiAffinity
@@ -165,6 +162,11 @@ namespace
 		if (!IsCurrentConnection(deviceId, sender))
 			return;
 
+		// StartAsync/OpenAsync are still running. Closing here disconnects the phone
+		// while Windows is bringing the link up, and the next attempt does it again.
+		if (g_connecting.find(deviceId) != g_connecting.end() && IsCurrentAttempt(deviceId, generation))
+			return;
+
 		auto it = g_audioPlaybackConnections.find(deviceId);
 		if (it == g_audioPlaybackConnections.end())
 			return;
@@ -173,8 +175,7 @@ namespace
 		g_audioPlaybackConnections.erase(it);
 		MarkDeviceClosed(deviceId);
 
-		bool stillConnecting = g_connecting.find(deviceId) != g_connecting.end() && IsCurrentAttempt(deviceId, generation);
-		if (!stillConnecting && g_devicePicker)
+		if (g_devicePicker)
 			g_devicePicker.SetDisplayStatus(deviceInfo, {}, DevicePickerDisplayStatusOptions::None);
 
 		try
@@ -553,14 +554,13 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 	auto const generation = BeginAttempt(deviceId);
 	auto const connectingOptions = DevicePickerDisplayStatusOptions::ShowProgress | DevicePickerDisplayStatusOptions::ShowDisconnectButton;
 
-	// A newer click replaces whatever this device was doing, including a connection
-	// that is still open. Release it before the first wait so its Closed event cannot
-	// land on the connection this attempt is about to create.
+	// A new click replaces a connection that is already open. It does not close a
+	// connection this same attempt is still opening. The first connect of a session
+	// finds nothing here and starts immediately, same as v1.3.1.
 	ReleaseTrackedConnection(deviceId);
 	picker.SetDisplayStatus(device, _(L"Connecting"), connectingOptions);
 
 	bool success = false;
-	bool settleOnce = true;
 	bool outerFailed = false;
 	std::wstring errorMessage;
 	int failures = 0;
@@ -579,8 +579,6 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 				if (g_shuttingDown || !IsCurrentAttempt(deviceId, generation))
 					co_return;
 			}
-
-			ReleaseTrackedConnection(deviceId);
 
 			AudioPlaybackConnection connection = nullptr;
 			bool retryable = true;
@@ -604,11 +602,15 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 					co_await connection.StartAsync();
 					co_await ResumeOnUi(ui);
 					if (g_shuttingDown || !IsCurrentAttempt(deviceId, generation))
+					{
+						if (IsCurrentConnection(deviceId, connection))
+							ReleaseTrackedConnection(deviceId);
 						co_return;
+					}
 
 					if (!IsCurrentConnection(deviceId, connection))
 					{
-						errorMessage = _(L"The request timed out");
+						errorMessage = _(L"Unknown error");
 						connection = nullptr;
 					}
 					else
@@ -616,24 +618,23 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 						auto result = co_await connection.OpenAsync();
 						co_await ResumeOnUi(ui);
 						if (g_shuttingDown || !IsCurrentAttempt(deviceId, generation))
+						{
+							if (IsCurrentConnection(deviceId, connection))
+								ReleaseTrackedConnection(deviceId);
 							co_return;
+						}
 
 						if (!IsCurrentConnection(deviceId, connection))
 						{
-							errorMessage = _(L"The request timed out");
+							// The system dropped this attempt. That is a real failure.
+							// Do not call it a timeout unless OpenAsync said so.
+							errorMessage = _(L"Unknown error");
 							connection = nullptr;
 						}
 						else switch (result.Status())
 						{
 						case AudioPlaybackConnectionOpenResultStatus::Success:
-							if (connection.State() == AudioPlaybackConnectionState::Opened)
-								opened = true;
-							else
-							{
-								errorMessage = _(L"The request timed out");
-								ReleaseTrackedConnection(deviceId);
-								connection = nullptr;
-							}
+							opened = true;
 							break;
 						case AudioPlaybackConnectionOpenResultStatus::RequestTimedOut:
 							errorMessage = _(L"The request timed out");
@@ -666,25 +667,25 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 			{
 				co_await ResumeOnUi(ui);
 				if (g_shuttingDown || !IsCurrentAttempt(deviceId, generation))
+				{
+					if (connection && IsCurrentConnection(deviceId, connection))
+						ReleaseTrackedConnection(deviceId);
 					co_return;
+				}
 				errorMessage = std::move(attemptMessage);
 				retryable = IsRetryableHresult(attemptCode);
 				opened = false;
 			}
 
 			if (g_shuttingDown || !IsCurrentAttempt(deviceId, generation))
-				co_return;
-
-			if (opened && settleOnce)
 			{
-				// Windows can report Success before the A2DP stream exists. Close this
-				// open and try once more before telling the user it is connected.
-				settleOnce = false;
-				ReleaseTrackedConnection(deviceId);
-				co_await DelayOnUi(ui, kSettleDelay);
-				continue;
+				if (connection && IsCurrentConnection(deviceId, connection))
+					ReleaseTrackedConnection(deviceId);
+				co_return;
 			}
 
+			// OpenAsync Success is the same outcome v1.3.1 showed as Connected.
+			// Closing it to "try once more" makes the phone connect and drop in a loop.
 			if (opened)
 			{
 				success = true;
@@ -712,8 +713,8 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 			if (failures >= kMaxAttempts)
 				break;
 
+			// The next pass waits out the cooldown recorded by the close above.
 			picker.SetDisplayStatus(device, _(L"Connecting"), connectingOptions);
-			co_await DelayOnUi(ui, kRetryDelay);
 		}
 	}
 	catch (winrt::hresult_error const&)
