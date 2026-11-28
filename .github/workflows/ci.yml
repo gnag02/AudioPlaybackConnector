@@ -52,13 +52,13 @@ jobs:
           $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { throw "Visual Studio C++ tools were not found on windows-latest." }
           Write-Host "Using Visual Studio at $vs"
-          $props = Get-ChildItem -Path $vs -Recurse -Filter Microsoft.Cpp.Default.props | Select-Object -First 1
-          if (-not $props) { throw "Microsoft.Cpp.Default.props was not found." }
-          $text = Get-Content -Raw $props.FullName
-          $match = [regex]::Match($text, "<PlatformToolset Condition=""[^""]*"">(v1\d\d)</PlatformToolset>")
-          if (-not $match.Success) { throw "Could not detect the installed PlatformToolset in $($props.FullName)." }
-          $toolset = $match.Groups[1].Value
-          Write-Host "PlatformToolset=$toolset"
+          $vcMsbuild = Join-Path $vs "MSBuild\Microsoft\VC"
+          $vcVer = Get-ChildItem $vcMsbuild -Directory | Where-Object { $_.Name -match '^v1\d\d$' } | Sort-Object Name | Select-Object -Last 1
+          if (-not $vcVer) { throw "No VC MSBuild directory under $vcMsbuild." }
+          $toolsetRoot = Join-Path $vcVer.FullName "Platforms\x64\PlatformToolsets"
+          $toolset = (Get-ChildItem $toolsetRoot -Directory | Where-Object { $_.Name -match '^v1\d\d$' } | Sort-Object Name | Select-Object -Last 1).Name
+          if (-not $toolset) { throw "No PlatformToolset under $toolsetRoot." }
+          Write-Host "VC props $($vcVer.Name), PlatformToolset=$toolset"
           foreach ($platform in @("x64", "x86")) {
             Write-Host "Building Release|$platform"
             msbuild AudioPlaybackConnector.sln /m "/p:Configuration=Release;Platform=$platform;PlatformToolset=$toolset" /verbosity:minimal
