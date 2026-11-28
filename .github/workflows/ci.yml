@@ -30,7 +30,6 @@ jobs:
           set -euo pipefail
           cd translate
           mkdir -p generated
-          pip install -r requirements.txt
           python po2ymo.py ./source/zh_CN.po ./generated/zh_CN.ymo
           python po2ymo.py ./source/zh_TW.po ./generated/zh_TW.ymo
           {
