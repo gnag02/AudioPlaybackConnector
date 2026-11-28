@@ -364,6 +364,12 @@
   <ItemGroup>
     <Manifest Include="AudioPlaybackConnector.manifest" />
   </ItemGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <!-- CppWinRT 2.0.200602 still uses <experimental/coroutine>, which current MSVC rejects unless this is set. -->
+      <PreprocessorDefinitions>_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
     <Import Project="packages\Microsoft.Windows.CppWinRT.2.0.200602.3\build\native\Microsoft.Windows.CppWinRT.targets" Condition="Exists('packages\Microsoft.Windows.CppWinRT.2.0.200602.3\build\native\Microsoft.Windows.CppWinRT.targets')" />
