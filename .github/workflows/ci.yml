@@ -1,0 +1,109 @@
+name: Build executables
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Setup NuGet
+        uses: nuget/setup-nuget@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate translations
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd translate
+          mkdir -p generated
+          pip install -r requirements.txt
+          python po2ymo.py ./source/zh_CN.po ./generated/zh_CN.ymo
+          python po2ymo.py ./source/zh_TW.po ./generated/zh_TW.ymo
+          {
+            echo '#include "../../targetver.h"'
+            echo '#include "windows.h"'
+            echo 'LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED'
+            echo '1 YMO "zh_CN.ymo"'
+            echo 'LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL'
+            echo '1 YMO "zh_TW.ymo"'
+          } > generated/translate.rc
+
+      - name: Restore NuGet packages
+        run: nuget restore AudioPlaybackConnector.sln
+
+      - name: Build Release x64 and Win32
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio C++ tools were not found on windows-latest." }
+          Write-Host "Using Visual Studio at $vs"
+          $props = Get-ChildItem -Path $vs -Recurse -Filter Microsoft.Cpp.Default.props | Select-Object -First 1
+          if (-not $props) { throw "Microsoft.Cpp.Default.props was not found." }
+          $text = Get-Content -Raw $props.FullName
+          $match = [regex]::Match($text, "<PlatformToolset Condition=""[^""]*"">(v1\d\d)</PlatformToolset>")
+          if (-not $match.Success) { throw "Could not detect the installed PlatformToolset in $($props.FullName)." }
+          $toolset = $match.Groups[1].Value
+          Write-Host "PlatformToolset=$toolset"
+          foreach ($platform in @("x64", "x86")) {
+            Write-Host "Building Release|$platform"
+            msbuild AudioPlaybackConnector.sln /m "/p:Configuration=Release;Platform=$platform;PlatformToolset=$toolset" /verbosity:minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: List executables
+        shell: pwsh
+        run: Get-ChildItem -Recurse -Filter AudioPlaybackConnector*.exe | Select-Object -ExpandProperty FullName
+
+      - name: Upload 64-bit executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: AudioPlaybackConnector64
+          path: x64/Release/AudioPlaybackConnector64.exe
+          if-no-files-found: error
+
+      - name: Upload 32-bit executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: AudioPlaybackConnector32
+          path: Release/AudioPlaybackConnector32.exe
+          if-no-files-found: error
+
+      - name: Publish preview release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release delete preview --yes --cleanup-tag || true
+          gh release create preview \
+            x64/Release/AudioPlaybackConnector64.exe \
+            Release/AudioPlaybackConnector32.exe \
+            --prerelease \
+            --target "${{ github.sha }}" \
+            --title "Preview build" \
+            --notes "$(cat <<'EOF'
+          Latest build of AudioPlaybackConnector with the reconnect fix.
+
+          - On a 64-bit PC, download **AudioPlaybackConnector64.exe**.
+          - On a 32-bit PC, download **AudioPlaybackConnector32.exe**.
+
+          There is no installer. Save the file and double-click it. Windows may ask you to confirm because the file is not signed.
+          EOF
+          )"
